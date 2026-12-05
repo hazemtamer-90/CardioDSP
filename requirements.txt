@@ -1,0 +1,9 @@
+# CardioDSP runtime dependencies
+streamlit==1.68.0
+numpy==2.5.5
+scipy==1.18.1
+matplotlib==3.11.2
+wfdb==6.1.0
+
+# Test dependency
+pytest==9.2.0
