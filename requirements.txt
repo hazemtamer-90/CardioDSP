@@ -7,3 +7,5 @@ wfdb==6.1.0
 
 # Test dependency
 pytest==9.2.0
+
+pyserial
