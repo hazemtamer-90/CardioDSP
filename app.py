@@ -609,31 +609,40 @@ if st.session_state.show_team_page:
 
 
 # ============================================================
-# LIVE ECG — ARDUINO UNO R3 + AD8232 (CONNECTION MONITOR)
+# LIVE ECG — ARDUINO UNO R3 + AD8232 (REAL-TIME MONITOR)
 # ============================================================
 
 if page == "Live ECG":
-    st.subheader("Arduino UNO R3 · AD8232")
-    st.write(
-        "Connect the Arduino UNO R3 to this computer over USB to verify serial "
-        "communication and monitor incoming data packets. This page checks the "
-        "hardware connection only; it does not record or display a physiological ECG."
+    st.subheader("CardioDSP · Live ECG Monitor")
+    st.caption(
+        "Real-time serial waveform, DSP conditioning, R-peak visualization "
+        "and estimated beat-to-beat rate."
     )
+
     live_port = st.text_input(
-        "Serial port", value="/dev/cu.usbmodem101",
-        help="macOS serial port for the connected Arduino UNO. Update this if the port changes.",
+        "Serial port",
+        value="/dev/cu.usbmodem1101",
+        help="Use the Arduino port shown by your operating system.",
+        key="live_serial_port",
     )
+
     live_device = st.session_state.live_device
-    live_connected = False
+    live_status = {}
+    live_running = False
     if live_device is not None:
         try:
             live_status = live_device.get_status()
-            live_connected = bool(live_status.get("connected")) and bool(live_status.get("running"))
-        except Exception:
-            live_connected = False
+            live_running = bool(live_status.get("running", False))
+        except Exception as error:
+            st.warning(f"Could not read Arduino status: {error}")
+
     connect_col, disconnect_col = st.columns(2)
     with connect_col:
-        if st.button("Connect Arduino", key="live_connect", disabled=live_connected):
+        if st.button(
+            "Connect Arduino", key="live_connect",
+            disabled=live_running, type="primary",
+            use_container_width=True,
+        ):
             try:
                 if live_device is not None:
                     try:
@@ -643,55 +652,371 @@ if page == "Live ECG":
                 device = LiveECG(port=live_port.strip(), sampling_rate=360)
                 device.connect()
                 st.session_state.live_device = device
+                st.session_state.live_signal = None
+                st.session_state.live_filtered = None
                 st.session_state.live_error = None
-                st.success("Arduino UNO R3 connected. Serial monitoring is running.")
                 st.rerun()
             except Exception as error:
                 st.session_state.live_error = str(error)
                 st.error(f"Connection failed: {error}")
+
     with disconnect_col:
-        if st.button("Disconnect Arduino", key="live_disconnect", disabled=not live_connected):
+        if st.button(
+            "Disconnect Arduino", key="live_disconnect",
+            disabled=not live_running, use_container_width=True,
+        ):
             try:
                 live_device.disconnect()
                 st.session_state.live_device = None
+                st.session_state.live_signal = None
+                st.session_state.live_filtered = None
                 st.session_state.live_error = None
-                st.success("Arduino disconnected.")
                 st.rerun()
             except Exception as error:
-                st.session_state.live_error = str(error)
-    live_device = st.session_state.live_device
-    if live_device is not None:
-        try:
-            live_status = live_device.get_status()
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Connection", "Connected" if live_status.get("connected") and live_status.get("running") else "Disconnected")
-            c2.metric("Received packets", f"{live_status.get('received', 0):,}")
-            c3.metric("Missing packets", f"{live_status.get('missing', 0):,}")
-            c4.metric("Invalid packets", f"{live_status.get('invalid', 0):,}")
-            st.caption(
-                f"Port: {live_status.get('port', live_port)} · Baud: {live_status.get('baudrate', 115200)} · "
-                f"Target sampling rate: {live_status.get('sampling_rate_target', 360)} Hz · "
-                f"ADC range: 0–{live_status.get('adc_max', 1023)}"
-            )
-            if "lead_off" in live_status:
-                if live_status["lead_off"]:
-                    st.warning("Lead-off status: one or more sensor leads are disconnected.")
-                else:
-                    st.success("Lead-off status: no disconnected leads reported.")
-            else:
-                st.info("Lead-off status is not exposed by the current serial receiver.")
-        except Exception as error:
-            st.warning(f"Could not read receiver status: {error}")
+                st.error(f"Disconnect failed: {error}")
+
     if st.session_state.live_error:
         st.error(st.session_state.live_error)
-    st.info(
-        "This module demonstrates Arduino-to-computer serial communication. The received packet "
-        "counter confirms data transfer only; it does not validate ECG waveform quality or provide a medical measurement."
+
+    live_device = st.session_state.live_device
+    if live_device is None:
+        st.info("Connect the Arduino to start the live monitor.")
+        st.stop()
+
+    st.markdown(
+        """
+        <div style="padding:12px 16px;border:1px solid #1c2a33;border-radius:12px;
+        background:#0b1218;margin:12px 0 18px;color:#b4c6cb">
+        <b style="color:#3dfc9e">LIVE MONITOR</b>
+        &nbsp; · &nbsp; Rolling 8-second window
+        &nbsp; · &nbsp; Refresh target: 2 frames/second
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    st.warning(
-        "Keep the AD8232 electrode cable disconnected during this USB communication demo. "
-        "The Arduino/AD8232 setup is not medically isolated and must not be used for human measurements "
-        "while connected to a non-isolated computer."
+
+    @st.fragment(run_every=0.5)
+    def live_monitor():
+        device = st.session_state.live_device
+        if device is None:
+            st.info("Arduino is disconnected.")
+            return
+
+        status = device.get_status()
+        fs_live = float(status.get("sampling_rate_target", 360))
+        window_seconds = 8
+        wanted = int(window_seconds * fs_live)
+
+        received = int(status.get("received", 0))
+        missing = int(status.get("missing", 0))
+        invalid = int(status.get("invalid", 0))
+        running = bool(status.get("running", False))
+        lo_plus = int(status.get("lo_plus", 0))
+        lo_minus = int(status.get("lo_minus", 0))
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Serial", "STREAMING" if running else "STOPPED")
+        m2.metric("Received", f"{received:,}")
+        m3.metric("Missing", f"{missing:,}")
+        m4.metric("Invalid", f"{invalid:,}")
+
+        if status.get("error"):
+            st.error(status["error"])
+        if lo_plus or lo_minus:
+            st.warning(
+                f"Lead-off status from board: LO+={lo_plus}, LO-={lo_minus}"
+            )
+
+        try:
+            # ECGSerialReceiver retains the most recent samples in its ring buffer.
+            samples = np.asarray(
+                device.receiver.get_latest_samples(wanted), dtype=float
+            )
+            samples = samples[np.isfinite(samples)]
+        except Exception as error:
+            st.error(f"Could not read the live sample buffer: {error}")
+            return
+
+        if samples.size < max(30, int(fs_live * 1.0)):
+            st.info(
+                f"Waiting for samples… {samples.size}/{wanted} samples "
+                f"currently available."
+            )
+            return
+
+        # Keep the display length consistent with the available buffer.
+        t = np.arange(samples.size, dtype=float) / fs_live
+
+        # Conditioning is applied to a display copy; the original ADC samples
+        # remain unchanged and are used for export.
+        centered = samples - np.median(samples)
+        filtered = centered.copy()
+        try:
+            if fs_live > 1.2:
+                sos_hp = scipy_signal.butter(
+                    2, 0.5, btype="highpass", fs=fs_live, output="sos"
+                )
+                filtered = scipy_signal.sosfiltfilt(sos_hp, filtered)
+            if fs_live / 2 > 50:
+                b_notch, a_notch = scipy_signal.iirnotch(
+                    50, 30, fs=fs_live
+                )
+                filtered = scipy_signal.filtfilt(
+                    b_notch, a_notch, filtered
+                )
+        except (ValueError, TypeError):
+            filtered = centered.copy()
+
+        # Build a parallel FIR band-pass result for a transparent IIR/FIR comparison.
+        # This is a display/analysis branch; raw ADC samples remain untouched.
+        fir_filtered = filtered.copy()
+        try:
+            fir_taps = min(101, max(31, int(fs_live * 0.28) // 2 * 2 + 1))
+            fir_taps = min(fir_taps, max(5, (samples.size // 3) * 2 - 1))
+            if fir_taps >= 5:
+                fir_coeff = scipy_signal.firwin(
+                    fir_taps, [0.5, min(40.0, fs_live / 2 - 1)],
+                    pass_zero=False, fs=fs_live
+                )
+                fir_filtered = scipy_signal.filtfilt(fir_coeff, [1.0], centered)
+        except (ValueError, TypeError):
+            fir_filtered = filtered.copy()
+
+        # Find candidate positive and negative QRS deflections, then use the
+        # polarity with the stronger aggregate prominence.
+        min_distance = max(1, int(fs_live * 0.35))
+        robust_scale = max(
+            float(np.percentile(np.abs(filtered), 75)), 1.0
+        )
+        prominence = max(robust_scale * 0.65, 3.0)
+        peaks_pos, props_pos = scipy_signal.find_peaks(
+            filtered, distance=min_distance, prominence=prominence
+        )
+        peaks_neg, props_neg = scipy_signal.find_peaks(
+            -filtered, distance=min_distance, prominence=prominence
+        )
+        score_pos = float(np.sum(props_pos.get("prominences", [])))
+        score_neg = float(np.sum(props_neg.get("prominences", [])))
+        peaks = peaks_pos if score_pos >= score_neg else peaks_neg
+
+        rr_seconds = np.diff(peaks) / fs_live if peaks.size >= 2 else np.array([])
+        valid_rr = rr_seconds[
+            (rr_seconds >= 60 / 180) & (rr_seconds <= 60 / 40)
+        ]
+        bpm = (
+            60.0 / float(np.median(valid_rr))
+            if valid_rr.size
+            else None
+        )
+
+        q1, q99 = np.percentile(samples, [1, 99])
+        adc_min, adc_max = float(np.min(samples)), float(np.max(samples))
+        clipping_count = int(np.sum((samples <= 1) | (samples >= 1022)))
+
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Estimated rate", f"{bpm:.0f} BPM" if bpm else "—")
+        r2.metric("Detected peaks", str(int(peaks.size)))
+        r3.metric("Window", f"{samples.size / fs_live:.1f} s")
+        r4.metric("ADC range", f"{adc_min:.0f}–{adc_max:.0f}")
+
+        if clipping_count:
+            st.warning(
+                f"{clipping_count} samples are at/near ADC limits; inspect "
+                "the raw signal before interpreting detected peaks."
+            )
+
+        fig, axes = plt.subplots(2, 1, figsize=(13, 6), sharex=True)
+        fig.patch.set_facecolor(PANEL)
+        for ax in axes:
+            ax.set_facecolor(PANEL)
+            ax.tick_params(colors=MUTED)
+            ax.grid(True, color=LINE, alpha=0.8, linewidth=0.6)
+            for spine in ax.spines.values():
+                spine.set_color(LINE)
+
+        axes[0].plot(t, samples, color=TRACE, linewidth=1.0)
+        axes[0].set_title("Live AD8232 Input · Raw ADC", color=TEXT)
+        axes[0].set_ylabel("ADC counts", color=MUTED)
+
+        axes[1].plot(t, filtered, color=TRACE, linewidth=1.0, label="Filtered")
+        if peaks.size:
+            axes[1].scatter(
+                t[peaks], filtered[peaks], color=ALERT, s=28,
+                zorder=4, label="Candidate R-peaks"
+            )
+        axes[1].set_title(
+            "Conditioned Signal · Candidate R-Peaks", color=TEXT
+        )
+        axes[1].set_xlabel("Time (s)", color=MUTED)
+        axes[1].set_ylabel("Relative amplitude", color=MUTED)
+        axes[1].legend(facecolor=PANEL, edgecolor=LINE, labelcolor=TEXT)
+        fig.tight_layout()
+        st.pyplot(fig, width="stretch")
+        plt.close(fig)
+
+        # Full comparison panels requested for the live acquisition workflow.
+        st.subheader("Original vs Filtered Signal")
+        compare_fig, compare_axes = plt.subplots(2, 1, figsize=(13, 5), sharex=True)
+        compare_fig.patch.set_facecolor(PANEL)
+        for ax in compare_axes:
+            ax.set_facecolor(PANEL)
+            ax.tick_params(colors=MUTED)
+            ax.grid(True, color=LINE, alpha=0.8, linewidth=0.6)
+            for spine in ax.spines.values():
+                spine.set_color(LINE)
+        compare_axes[0].plot(t, samples, color="#35d9ff", linewidth=0.9)
+        compare_axes[0].set_title("Original live signal", color=TEXT)
+        compare_axes[0].set_ylabel("ADC counts", color=MUTED)
+        compare_axes[1].plot(t, filtered, color=TRACE, linewidth=0.9, label="IIR: high-pass + notch")
+        compare_axes[1].plot(t, fir_filtered, color="#ffad5c", linewidth=0.8, alpha=0.85, label="FIR band-pass")
+        compare_axes[1].set_title("Filtered signal comparison", color=TEXT)
+        compare_axes[1].set_xlabel("Time (s)", color=MUTED)
+        compare_axes[1].set_ylabel("Relative amplitude", color=MUTED)
+        compare_axes[1].legend(facecolor=PANEL, edgecolor=LINE, labelcolor=TEXT)
+        compare_fig.tight_layout()
+        st.pyplot(compare_fig, width="stretch")
+        plt.close(compare_fig)
+
+        st.subheader("Frequency-Domain Comparison (FFT)")
+        fft_fig, fft_axes = plt.subplots(1, 2, figsize=(13, 4))
+        fft_fig.patch.set_facecolor(PANEL)
+        for ax, trace, title in zip(
+            fft_axes, (centered, filtered), ("Original spectrum", "Filtered spectrum")
+        ):
+            freqs, power = scipy_signal.periodogram(trace, fs=fs_live, detrend="constant")
+            ax.plot(freqs, 10 * np.log10(power + 1e-12), color=TRACE, linewidth=0.9)
+            ax.set_xlim(0, min(100, fs_live / 2))
+            ax.set_title(title, color=TEXT)
+            ax.set_xlabel("Frequency (Hz)", color=MUTED)
+            ax.set_ylabel("Power (dB/Hz)", color=MUTED)
+            ax.tick_params(colors=MUTED)
+            ax.grid(True, color=LINE, alpha=0.8, linewidth=0.6)
+            ax.set_facecolor(PANEL)
+            for spine in ax.spines.values():
+                spine.set_color(LINE)
+        fft_fig.tight_layout()
+        st.pyplot(fft_fig, width="stretch")
+        plt.close(fft_fig)
+
+        st.subheader("Time-Frequency Analysis (STFT Spectrogram)")
+        stft_fig, stft_ax = plt.subplots(figsize=(13, 3.8))
+        stft_fig.patch.set_facecolor(PANEL)
+        stft_ax.set_facecolor(PANEL)
+        f_stft, t_stft, z_stft = scipy_signal.stft(
+            filtered, fs=fs_live, nperseg=min(256, samples.size),
+            noverlap=min(192, max(0, min(256, samples.size) - 1))
+        )
+        stft_db = 20 * np.log10(np.abs(z_stft) + 1e-9)
+        mesh = stft_ax.pcolormesh(t_stft, f_stft, stft_db, shading="auto", cmap="viridis")
+        stft_ax.set_ylim(0, min(100, fs_live / 2))
+        stft_ax.set_title("Live ECG Spectrogram — STFT", color=TEXT)
+        stft_ax.set_xlabel("Time (s)", color=MUTED)
+        stft_ax.set_ylabel("Frequency (Hz)", color=MUTED)
+        stft_ax.tick_params(colors=MUTED)
+        for spine in stft_ax.spines.values():
+            spine.set_color(LINE)
+        cbar = stft_fig.colorbar(mesh, ax=stft_ax, pad=0.01)
+        cbar.set_label("Magnitude (dB)", color=MUTED)
+        cbar.ax.yaxis.set_tick_params(color=MUTED)
+        stft_fig.tight_layout()
+        st.pyplot(stft_fig, width="stretch")
+        plt.close(stft_fig)
+
+        st.subheader("Average Heartbeat Template")
+        pre_samples = int(0.20 * fs_live)
+        post_samples = int(0.45 * fs_live)
+        beat_segments = [
+            filtered[int(pk) - pre_samples:int(pk) + post_samples]
+            for pk in peaks
+            if int(pk) - pre_samples >= 0 and int(pk) + post_samples <= len(filtered)
+        ]
+        if len(beat_segments) >= 2:
+            template_matrix = np.vstack(beat_segments)
+            average_template = np.mean(template_matrix, axis=0)
+            template_time = (np.arange(average_template.size) - pre_samples) / fs_live
+            template_fig, template_ax = plt.subplots(figsize=(11, 3.4))
+            template_fig.patch.set_facecolor(PANEL)
+            template_ax.set_facecolor(PANEL)
+            template_ax.plot(template_time, average_template, color=TRACE, linewidth=1.6)
+            template_ax.axvline(0, color=ALERT, linestyle="--", linewidth=1, label="Detected peak")
+            template_ax.set_title(
+                f"Average heartbeat template ({len(beat_segments)} candidate beats)", color=TEXT
+            )
+            template_ax.set_xlabel("Time relative to candidate R-peak (s)", color=MUTED)
+            template_ax.set_ylabel("Relative amplitude", color=MUTED)
+            template_ax.tick_params(colors=MUTED)
+            template_ax.grid(True, color=LINE, alpha=0.8, linewidth=0.6)
+            template_ax.legend(facecolor=PANEL, edgecolor=LINE, labelcolor=TEXT)
+            for spine in template_ax.spines.values():
+                spine.set_color(LINE)
+            template_fig.tight_layout()
+            st.pyplot(template_fig, width="stretch")
+            plt.close(template_fig)
+        else:
+            st.info("At least two complete candidate beats are needed to build an average heartbeat template.")
+
+        st.caption(
+            f"Target sampling rate: {fs_live:g} Hz · "
+            f"Lead-off counters: {int(status.get('lead_off_count', 0))} · "
+            f"ADC 1st–99th percentile: {q1:.0f}–{q99:.0f}"
+        )
+
+        if valid_rr.size:
+            rr_ms = valid_rr * 1000
+            st.subheader("Beat-to-beat intervals")
+            st.line_chart(
+                {
+                    "RR interval (ms)": rr_ms
+                },
+                height=180,
+            )
+        else:
+            st.info(
+                "Not enough stable candidate peaks yet to estimate beat-to-beat rate."
+            )
+
+        if st.button(
+            "Save Current 8-Second Window",
+            key="live_save_window",
+            use_container_width=True,
+        ):
+            st.session_state.live_signal = samples.copy()
+            st.session_state.live_filtered = filtered.copy()
+            st.success("Current live window saved for offline analysis.")
+
+    live_monitor()
+
+    if st.session_state.live_signal is not None:
+        saved = as_float_array(
+            st.session_state.live_signal, "saved live signal"
+        )
+        st.divider()
+        st.subheader("Saved Live Segment")
+        st.metric("Saved samples", f"{len(saved):,}")
+        saved_fs = float(
+            st.session_state.live_device.sampling_rate
+            if st.session_state.live_device is not None else 360
+        )
+        saved_time = np.arange(len(saved)) / saved_fs
+        csv_data = "sample_index,time_seconds,adc_count\n" + "\n".join(
+            f"{i},{saved_time[i]:.6f},{value:.0f}"
+            for i, value in enumerate(saved)
+        )
+        st.download_button(
+            "Download Live ECG CSV",
+            data=csv_data,
+            file_name="cardiodsp_live_ecg.csv",
+            mime="text/csv",
+            key="live_download_csv",
+        )
+        if st.button("Clear Saved Segment", key="live_clear_saved"):
+            st.session_state.live_signal = None
+            st.session_state.live_filtered = None
+            st.rerun()
+
+    st.caption(
+        "R-peak markers and BPM are algorithmic estimates from the displayed "
+        "window. Review signal quality and artifacts before using the results."
     )
     st.stop()
 
