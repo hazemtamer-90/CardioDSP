@@ -4,6 +4,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy import signal as scipy_signal
 
 from core.analysis import load_ecg
 from core.noise import add_powerline_noise, add_baseline_wander
@@ -12,6 +13,7 @@ from core.detection import detect_r_peaks, calculate_heart_rate, evaluate_detect
 from core.hrv import calculate_hrv
 from core.evaluation import calculate_snr, calculate_rmse
 from modules.plots import plot_ecg, plot_frequency_spectrum, plot_r_peaks
+from core.acquisition.live_ecg import LiveECG
 
 
 # ============================================================
@@ -35,6 +37,8 @@ PAGES = {
     "Combined pipeline": ("Combined DSP pipeline", "Both noise sources, cleaned by two cascaded filter stages."),
     "R-peak detection": ("R-peak detection", "Locate heartbeats and score them against the MIT-BIH annotations."),
     "HRV analysis": ("Heart rate variability", "How the time between normal beats changes across the recording."),
+    "Live ECG": ("Live ECG acquisition", "Acquire ECG samples from the Arduino UNO R3 and AD8232 sensor."),
+    "DSP Concepts Lab": ("DSP Concepts & Applications Lab", "Z-Transform, FIR/IIR, DTFT, DFT, convolution, and LTI system analysis using ECG data."),
 }
 
 st.markdown(
@@ -152,7 +156,7 @@ def style_figure(fig):
 
 
 def render_figure(fig):
-    st.pyplot(style_figure(fig), use_container_width=True)
+    st.pyplot(style_figure(fig), width="stretch")
     plt.close(fig)
 
 
@@ -278,6 +282,8 @@ FLOWS = {
     "Combined pipeline": ["Clean ECG", "+ drift and 50 Hz", "High-pass", "Notch", "SNR / RMSE"],
     "R-peak detection": ["Clean ECG", "Peak detector", "50 ms matching", "F1 score"],
     "HRV analysis": ["Reference beats", "NN intervals", "SDNN · RMSSD · pNN50"],
+    "Live ECG": ["Arduino UNO R3", "AD8232 signal", "Serial acquisition", "DSP filtering"],
+    "DSP Concepts Lab": ["ECG input", "FIR / IIR design", "Z-domain analysis", "Frequency & time-domain validation"],
 }
 
 
@@ -498,11 +504,27 @@ STATE_DEFAULTS = {
     "combined_filtered": None,
     "detection_results": None,
     "hrv_results": None,
+    "live_device": None,
+    "live_signal": None,
+    "live_filtered": None,
+    "live_error": None,
 }
 
 for state_key, default_value in STATE_DEFAULTS.items():
     if state_key not in st.session_state:
         st.session_state[state_key] = default_value
+
+
+def open_team_page():
+    st.session_state["show_team_page"] = True
+
+
+def open_analysis_page():
+    st.session_state["show_team_page"] = False
+
+
+if "show_team_page" not in st.session_state:
+    st.session_state["show_team_page"] = False
 
 
 with st.sidebar:
@@ -513,46 +535,165 @@ with st.sidebar:
         "<div><b>CardioDSP</b><small>ECG signal processing lab</small></div></div>",
         unsafe_allow_html=True,
     )
+    st.button("✦  Our Team", key="open_team_page", on_click=open_team_page, use_container_width=True)
+    st.markdown("---")
     selected_record = st.selectbox(
-        "Select MIT-BIH Record",
-        options=("100", "101", "102"),
-        index=0,
+        "Select MIT-BIH Record", options=("100", "101", "102"), index=0,
         help="Choose a recording for signal processing, R-peak detection, and HRV analysis.",
     )
-
     if st.button("Load ECG Signal", key="load_ecg"):
         try:
             with st.spinner(f"Loading MIT-BIH Record {selected_record}..."):
                 loaded_ecg = load_ecg(selected_record)
                 loaded_ecg["record_name"] = selected_record
-
-                loaded_signal = as_float_array(
-                    loaded_ecg["signal"], "ECG signal"
-                )
+                loaded_signal = as_float_array(loaded_ecg["signal"], "ECG signal")
                 loaded_fs = float(loaded_ecg["sampling_rate"])
-
                 if loaded_fs <= 0:
                     raise ValueError("Sampling frequency must be positive.")
-
                 st.session_state.ecg = loaded_ecg
-
-                # Clear results from the previous record/experiment.
                 for state_key in STATE_DEFAULTS:
                     if state_key != "ecg":
                         st.session_state[state_key] = None
-
-            st.success(
-                f"ECG signal loaded successfully "
-                f"({len(loaded_signal):,} samples at {loaded_fs:g} Hz)."
-            )
+            st.success(f"ECG signal loaded successfully ({len(loaded_signal):,} samples at {loaded_fs:g} Hz).")
         except Exception as error:
             st.error(f"ECG loading failed: {error}")
-
     st.markdown("---")
-    page = st.radio("Analysis modules", list(PAGES), key="page")
+    page = st.radio("Analysis modules", list(PAGES), key="page", on_change=open_analysis_page)
     st.markdown("---")
     st.caption("MIT-BIH Arrhythmia Database")
     st.caption("Research / educational prototype. Not intended for medical diagnosis.")
+
+
+# ============================================================
+# LIVE ECG — ARDUINO UNO R3 + AD8232
+# ============================================================
+
+if st.session_state.show_team_page:
+    st.markdown(
+        "<div class='page-head'><h2>Our Team</h2><p>The people behind the CardioDSP project.</p></div>",
+        unsafe_allow_html=True,
+    )
+    team_members = [
+        ("01", "Hazem Tamer", "921240048"),
+        ("02", "Nada Mohamed Ahmed", "921240216"),
+        ("03", "Aliaa Ali", "921240121"),
+        ("04", "Fatma Nasser", "921240142"),
+        ("05", "Karyn Ayman", "921240144"),
+    ]
+    rows = "".join(
+        f"<tr><td class='team-no'>{number}</td><td>{name}</td><td class='team-code'>{code}</td></tr>"
+        for number, name, code in team_members
+    )
+    st.markdown(
+        """
+        <style>
+        .team-card{background:linear-gradient(145deg,rgba(22,40,48,.92),rgba(8,15,20,.96));
+        border:1px solid #1c2a33;border-radius:18px;padding:22px;
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 16px 38px rgba(0,0,0,.24)}
+        .team-card table{width:100%;border-collapse:collapse}
+        .team-card th{color:#7f969e;font-size:.78rem;font-weight:600;text-align:left;
+        padding:13px 14px;border-bottom:1px solid #26404a}
+        .team-card td{color:#e9f2f1;padding:17px 14px;border-bottom:1px solid #1c2a33;font-size:.94rem}
+        .team-card tr:last-child td{border-bottom:0}
+        .team-card .team-no{color:#3dfc9e;font-family:'IBM Plex Mono',monospace;width:12%}
+        .team-card .team-code{color:#35d9ff;font-family:'IBM Plex Mono',monospace}
+        .team-card tr:hover td{background:rgba(61,252,158,.035)}
+        @media(max-width:600px){.team-card{padding:10px;overflow-x:auto}.team-card td{padding:13px 9px;font-size:.82rem}.team-card th{padding:10px 9px}}
+        </style>
+        <div class="team-card"><table><thead><tr><th>#</th><th>Member Name</th><th>University Code</th></tr></thead>
+        <tbody>""" + rows + """</tbody></table></div>""",
+        unsafe_allow_html=True,
+    )
+    st.caption("CardioDSP · ECG Signal Processing & Analysis System")
+    st.stop()
+
+
+# ============================================================
+# LIVE ECG — ARDUINO UNO R3 + AD8232 (CONNECTION MONITOR)
+# ============================================================
+
+if page == "Live ECG":
+    st.subheader("Arduino UNO R3 · AD8232")
+    st.write(
+        "Connect the Arduino UNO R3 to this computer over USB to verify serial "
+        "communication and monitor incoming data packets. This page checks the "
+        "hardware connection only; it does not record or display a physiological ECG."
+    )
+    live_port = st.text_input(
+        "Serial port", value="/dev/cu.usbmodem101",
+        help="macOS serial port for the connected Arduino UNO. Update this if the port changes.",
+    )
+    live_device = st.session_state.live_device
+    live_connected = False
+    if live_device is not None:
+        try:
+            live_status = live_device.get_status()
+            live_connected = bool(live_status.get("connected")) and bool(live_status.get("running"))
+        except Exception:
+            live_connected = False
+    connect_col, disconnect_col = st.columns(2)
+    with connect_col:
+        if st.button("Connect Arduino", key="live_connect", disabled=live_connected):
+            try:
+                if live_device is not None:
+                    try:
+                        live_device.disconnect()
+                    except Exception:
+                        pass
+                device = LiveECG(port=live_port.strip(), sampling_rate=360)
+                device.connect()
+                st.session_state.live_device = device
+                st.session_state.live_error = None
+                st.success("Arduino UNO R3 connected. Serial monitoring is running.")
+                st.rerun()
+            except Exception as error:
+                st.session_state.live_error = str(error)
+                st.error(f"Connection failed: {error}")
+    with disconnect_col:
+        if st.button("Disconnect Arduino", key="live_disconnect", disabled=not live_connected):
+            try:
+                live_device.disconnect()
+                st.session_state.live_device = None
+                st.session_state.live_error = None
+                st.success("Arduino disconnected.")
+                st.rerun()
+            except Exception as error:
+                st.session_state.live_error = str(error)
+    live_device = st.session_state.live_device
+    if live_device is not None:
+        try:
+            live_status = live_device.get_status()
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Connection", "Connected" if live_status.get("connected") and live_status.get("running") else "Disconnected")
+            c2.metric("Received packets", f"{live_status.get('received', 0):,}")
+            c3.metric("Missing packets", f"{live_status.get('missing', 0):,}")
+            c4.metric("Invalid packets", f"{live_status.get('invalid', 0):,}")
+            st.caption(
+                f"Port: {live_status.get('port', live_port)} · Baud: {live_status.get('baudrate', 115200)} · "
+                f"Target sampling rate: {live_status.get('sampling_rate_target', 360)} Hz · "
+                f"ADC range: 0–{live_status.get('adc_max', 1023)}"
+            )
+            if "lead_off" in live_status:
+                if live_status["lead_off"]:
+                    st.warning("Lead-off status: one or more sensor leads are disconnected.")
+                else:
+                    st.success("Lead-off status: no disconnected leads reported.")
+            else:
+                st.info("Lead-off status is not exposed by the current serial receiver.")
+        except Exception as error:
+            st.warning(f"Could not read receiver status: {error}")
+    if st.session_state.live_error:
+        st.error(st.session_state.live_error)
+    st.info(
+        "This module demonstrates Arduino-to-computer serial communication. The received packet "
+        "counter confirms data transfer only; it does not validate ECG waveform quality or provide a medical measurement."
+    )
+    st.warning(
+        "Keep the AD8232 electrode cable disconnected during this USB communication demo. "
+        "The Arduino/AD8232 setup is not medically isolated and must not be used for human measurements "
+        "while connected to a non-isolated computer."
+    )
+    st.stop()
 
 
 # ============================================================
@@ -1117,9 +1258,10 @@ if page == "HRV analysis":
         st.info("Run R-Peak Detection to calculate HRV metrics.")
     else:
         st.caption(
-            "HRV is calculated from MIT-BIH reference annotations. If annotation "
-            "symbols are available, only intervals between two adjacent normal "
-            "(N) beats are included in the NN series."
+            "HRV is calculated using MIT-BIH reference beat annotations, "
+            "not the detected R-peaks. Only intervals between two consecutive "
+            "normal (N) beats are included in the NN series. Implausible and "
+            "outlier intervals are excluded using the configured screening criteria."
         )
 
         # Accept the key names used by the current HRV module and provide
@@ -1155,8 +1297,8 @@ if page == "HRV analysis":
 
         metric_col1, metric_col2, metric_col3 = st.columns(3)
         metric_col1.metric(
-            "Mean RR",
-            f"{float(hrv_results.get('mean_rr_ms', np.nan)):.2f} ms",
+            "Mean NN",
+            f"{float(hrv_results.get('mean_nn_ms', hrv_results.get('mean_rr_ms', np.nan))):.2f} ms",
         )
         metric_col2.metric(
             "SDNN",
@@ -1199,7 +1341,7 @@ if page == "HRV analysis":
             f"{int(hrv_results.get('valid_nn_count', len(intervals_ms))):,}",
         )
         count_col3.metric(
-            "Removed Intervals",
+            "Rejected NN Intervals",
             f"{int(hrv_results.get('removed_interval_count', 0)):,}",
         )
 
@@ -1260,6 +1402,355 @@ if page == "HRV analysis":
             "successive differences greater than 50 ms. These are educational "
             "signal-analysis outputs, not a medical diagnosis."
         )
+
+
+
+# ============================================================
+# PAGE: DSP CONCEPTS & APPLICATIONS LAB
+# ============================================================
+
+if page == "DSP Concepts Lab":
+    st.write(
+        "A practical companion to the course lectures. Each experiment below "
+        "uses the selected MIT-BIH ECG record and connects the mathematical "
+        "concept to an actual signal-processing task."
+    )
+    st.info(
+        "The demonstrations use the loaded MIT-BIH record. Filter designs and "
+        "plots are educational experiments; they are not clinical settings."
+    )
+
+    # Use a bounded segment for responsive plots and direct DFT calculations.
+    max_seconds = min(8.0, len(signal) / fs)
+    if max_seconds <= 0:
+        st.error("The selected ECG record is empty.")
+        st.stop()
+    segment_seconds = st.slider(
+        "ECG segment duration for experiments (seconds)",
+        min_value=1.0,
+        max_value=float(max(1.0, min(8.0, np.floor(max_seconds)))),
+        value=float(max(1.0, min(5.0, np.floor(max_seconds)))),
+        step=1.0,
+        key="concept_segment_seconds",
+    )
+    n_segment = min(len(signal), int(segment_seconds * fs))
+    x = as_float_array(signal[:n_segment], "DSP concepts ECG segment")
+    x = x - np.mean(x)
+    time_axis = np.arange(len(x)) / fs
+
+    st.subheader("Experiment 1 — FIR vs IIR Filtering")
+    st.markdown(
+        "Both filters are designed as ECG band-pass filters. FIR uses a finite "
+        "impulse response; IIR uses a recursive Butterworth implementation."
+    )
+    fir_taps = st.select_slider(
+        "FIR number of taps",
+        options=[31, 51, 81, 101, 151],
+        value=101,
+        key="concept_fir_taps",
+    )
+    iir_order = st.select_slider(
+        "IIR Butterworth order",
+        options=[2, 3, 4, 5, 6],
+        value=4,
+        key="concept_iir_order",
+    )
+    low_cut = 0.5
+    high_cut = min(40.0, fs / 2 - 1.0)
+    try:
+        fir_b = scipy_signal.firwin(
+            int(fir_taps), [low_cut, high_cut],
+            pass_zero=False, fs=fs, window="hamming"
+        )
+        fir_a = np.array([1.0])
+        iir_b, iir_a = scipy_signal.butter(
+            int(iir_order), [low_cut, high_cut],
+            btype="bandpass", fs=fs, output="ba"
+        )
+        fir_y = scipy_signal.lfilter(fir_b, fir_a, x)
+        iir_y = scipy_signal.lfilter(iir_b, iir_a, x)
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.metric("FIR coefficients", len(fir_b))
+            st.metric("FIR group-delay estimate", f"{(len(fir_b)-1)/(2*fs)*1000:.1f} ms")
+        with c2:
+            st.metric("IIR order", int(iir_order))
+            st.metric("IIR poles", len(np.roots(iir_a)))
+
+        st.subheader("ECG output comparison")
+        show_signal_comparison(
+            x, fir_y, fs, "ECG input (DC removed)", "FIR band-pass output",
+            seconds=min(5, len(x) / fs)
+        )
+        show_signal_comparison(
+            x, iir_y, fs, "ECG input (DC removed)", "IIR Butterworth output",
+            seconds=min(5, len(x) / fs)
+        )
+
+        w_fir, h_fir = scipy_signal.freqz(fir_b, fir_a, worN=2048, fs=fs)
+        w_iir, h_iir = scipy_signal.freqz(iir_b, iir_a, worN=2048, fs=fs)
+        fig, ax = plt.subplots(figsize=(11, 4))
+        ax.plot(w_fir, 20*np.log10(np.maximum(np.abs(h_fir), 1e-10)), label="FIR")
+        ax.plot(w_iir, 20*np.log10(np.maximum(np.abs(h_iir), 1e-10)), label="IIR")
+        ax.set_xlim(0, min(80, fs/2))
+        ax.set_ylim(-100, 10)
+        ax.set_xlabel("Frequency (Hz)")
+        ax.set_ylabel("Magnitude (dB)")
+        ax.set_title("FIR and IIR Magnitude Responses")
+        ax.legend()
+        fig.tight_layout()
+        render_figure(fig)
+
+        st.caption(
+            "The displayed outputs use causal lfilter processing. FIR has a finite "
+            "impulse response and linear phase for this symmetric design; IIR is "
+            "recursive and generally has nonlinear phase."
+        )
+    except Exception as error:
+        st.error(f"FIR/IIR experiment failed: {error}")
+
+    st.divider()
+    st.subheader("Experiment 2 — Z-Transform, Poles, Zeros, ROC & Stability")
+    st.markdown(
+        "For a causal LTI filter, the transfer function is represented by "
+        r"$H(z)=B(z)/A(z)$. Its poles are the roots of the denominator and its "
+        "zeros are the roots of the numerator."
+    )
+    z_filter = st.selectbox(
+        "Choose a filter for Z-domain analysis",
+        ["IIR Butterworth", "FIR band-pass"],
+        key="concept_z_filter",
+    )
+
+    if z_filter == "IIR Butterworth":
+        z_b, z_a = np.asarray(iir_b, dtype=float), np.asarray(iir_a, dtype=float)
+        filter_kind = "IIR"
+    else:
+        z_b, z_a = np.asarray(fir_b, dtype=float), np.asarray(fir_a, dtype=float)
+        filter_kind = "FIR"
+
+    # Convert H(z) from powers of z^-1 to ordinary polynomials in z.
+    # Padding the shorter coefficient array at the END preserves the FIR
+    # denominator z^M and therefore its M poles at the origin.
+    poly_len = max(len(z_b), len(z_a))
+    b_z = np.pad(z_b, (0, poly_len - len(z_b)))
+    a_z = np.pad(z_a, (0, poly_len - len(z_a)))
+    zeros_all = np.roots(b_z) if np.any(np.abs(b_z) > 0) else np.array([], dtype=complex)
+    poles_all = np.roots(a_z) if np.any(np.abs(a_z) > 0) else np.array([], dtype=complex)
+
+    # Cancel common roots numerically before reporting the reduced transfer function.
+    poles_remaining = list(poles_all)
+    zeros_remaining = []
+    for zero in zeros_all:
+        match = next(
+            (i for i, pole in enumerate(poles_remaining)
+             if abs(zero - pole) <= 1e-7 * (1 + abs(zero))),
+            None,
+        )
+        if match is None:
+            zeros_remaining.append(zero)
+        else:
+            poles_remaining.pop(match)
+    zeros = np.asarray(zeros_remaining, dtype=complex)
+    poles = np.asarray(poles_remaining, dtype=complex)
+    pole_radii = np.abs(poles)
+    max_pole_radius = float(np.max(pole_radii)) if poles.size else 0.0
+    causal_stable = bool(np.all(pole_radii < 1.0 - 1e-9))
+
+    zc1, zc2, zc3 = st.columns(3)
+    zc1.metric("Zeros", f"{len(zeros):,}")
+    zc2.metric("Poles", f"{len(poles):,}")
+    zc3.metric("Causal stability", "Stable" if causal_stable else "Unstable")
+
+    fig, ax = plt.subplots(figsize=(8, 7))
+    theta = np.linspace(0, 2 * np.pi, 600)
+    ax.plot(np.cos(theta), np.sin(theta), "--", color="#7f969e",
+            linewidth=1.2, label="Unit circle")
+    if zeros.size:
+        ax.scatter(zeros.real, zeros.imag, marker="o", facecolors="none",
+                   edgecolors="#35d9ff", s=65, linewidths=1.5,
+                   label="Zeros", zorder=3)
+    if poles.size:
+        ax.scatter(poles.real, poles.imag, marker="x", color="#ff5d6c",
+                   s=65, linewidths=1.8, label="Poles", zorder=4)
+    ax.axhline(0, color="#3dfc9e", linewidth=0.9, alpha=0.8)
+    ax.axvline(0, color="#3dfc9e", linewidth=0.9, alpha=0.8)
+    all_roots = np.concatenate([zeros, poles]) if (zeros.size or poles.size) else np.array([0j])
+    extent = min(max(1.15, float(np.max(np.abs(all_roots))) * 1.12), 3.0)
+    ax.set_xlim(-extent, extent)
+    ax.set_ylim(-extent, extent)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("Real")
+    ax.set_ylabel("Imaginary")
+    ax.set_title(f"{filter_kind} Pole-Zero Plot with Unit Circle")
+    ax.legend(loc="best")
+    fig.tight_layout()
+    render_figure(fig)
+
+    if filter_kind == "FIR":
+        st.write(
+            f"Equivalent z-polynomial: {len(poles)} pole(s) at the origin "
+            "before any pole-zero cancellation."
+        )
+        st.success(
+            "This causal FIR filter is BIBO stable because its impulse response "
+            "has finite duration. Its ROC is the entire z-plane except any "
+            "origin singularity remaining after pole-zero cancellation."
+        )
+    elif causal_stable:
+        st.success(
+            f"All {len(poles)} poles are strictly inside the unit circle "
+            f"(maximum pole radius = {max_pole_radius:.6f}). For the causal "
+            "realization, the ROC is outside the outermost pole and includes "
+            "the unit circle, so the system is BIBO stable."
+        )
+    else:
+        st.warning(
+            f"The maximum pole radius is {max_pole_radius:.6f}. At least one "
+            "pole is on or outside the unit circle, so the causal realization "
+            "is not BIBO stable."
+        )
+    st.caption(
+        "Pole-zero counts are computed from the equivalent polynomials in z, "
+        "with common roots cancelled numerically. ROC statements assume a "
+        "causal (right-sided) realization; a different-sided sequence can "
+        "have a different ROC."
+    )
+
+    st.divider()
+    st.subheader("Experiment 3 — DTFT and Frequency Response")
+    st.markdown(
+        "The DTFT is continuous in digital frequency. For a rational LTI system, "
+        "evaluating its Z-transform on the unit circle (z = eʲω) gives the "
+        "frequency response, provided the unit circle belongs to the ROC."
+    )
+    dtft_b, dtft_a = (iir_b, iir_a) if z_filter == "IIR Butterworth" else (fir_b, fir_a)
+    f_dtft, h_dtft = scipy_signal.freqz(dtft_b, dtft_a, worN=2048, fs=fs)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True)
+    ax1.plot(f_dtft, 20*np.log10(np.maximum(np.abs(h_dtft), 1e-10)))
+    ax1.set_ylabel("Magnitude (dB)")
+    ax1.set_title("DTFT / LTI Frequency Response")
+    ax1.set_xlim(0, min(80, fs/2))
+    ax2.plot(f_dtft, np.unwrap(np.angle(h_dtft)))
+    ax2.set_xlabel("Frequency (Hz)")
+    ax2.set_ylabel("Phase (radians)")
+    fig.tight_layout()
+    render_figure(fig)
+    st.caption(
+        "This is the filter frequency response evaluated on the unit circle, "
+        "not a claim that a finite-length FFT plot is itself a separate DTFT implementation."
+    )
+
+    st.divider()
+    st.subheader("Experiment 4 — DFT vs FFT")
+    st.markdown(
+        "The DFT is calculated directly from its summation for a short ECG block, "
+        "then compared with the FFT algorithm, which computes the same DFT more efficiently."
+    )
+    dft_n = min(128, len(x))
+    dft_x = x[:dft_n]
+    n_idx = np.arange(dft_n)
+    k_idx = np.arange(dft_n)
+    dft_matrix = np.exp(-2j * np.pi * np.outer(k_idx, n_idx) / dft_n)
+    dft_direct = dft_matrix @ dft_x
+    dft_fast = np.fft.fft(dft_x)
+    dft_error = float(np.max(np.abs(dft_direct - dft_fast)))
+    freqs = np.fft.fftfreq(dft_n, d=1/fs)
+    positive = freqs >= 0
+    dcol1, dcol2 = st.columns(2)
+    dcol1.metric("DFT block length", dft_n)
+    dcol2.metric("Maximum |DFT − FFT|", f"{dft_error:.3e}")
+    fig, ax = plt.subplots(figsize=(11, 4))
+    ax.plot(freqs[positive], np.abs(dft_direct[positive]), label="Direct DFT")
+    ax.plot(freqs[positive], np.abs(dft_fast[positive]), "--", label="FFT")
+    ax.set_xlabel("Frequency (Hz)")
+    ax.set_ylabel("Magnitude")
+    ax.set_title("Direct DFT and FFT — Same Spectrum")
+    ax.legend()
+    fig.tight_layout()
+    render_figure(fig)
+    st.success("The direct DFT and FFT should agree up to floating-point numerical precision.")
+
+    st.divider()
+    st.subheader("Experiment 5 — Convolution and Impulse Response")
+    st.markdown(
+        "For an LTI system, y[n] = x[n] * h[n]. The following experiment "
+        "compares direct linear convolution with the causal FIR filtering result."
+    )
+    conv_len = min(256, len(x))
+    conv_x = x[:conv_len]
+    conv_h = fir_b
+    conv_direct = np.convolve(conv_x, conv_h, mode="full")
+    conv_filter = scipy_signal.lfilter(conv_h, [1.0], conv_x)
+    conv_error = float(np.max(np.abs(conv_direct[:conv_len] - conv_filter)))
+    cc1, cc2 = st.columns(2)
+    cc1.metric("Impulse-response length", len(conv_h))
+    cc2.metric("Convolution / FIR output error", f"{conv_error:.3e}")
+    fig, ax = plt.subplots(figsize=(11, 4))
+    plot_count = min(500, len(conv_direct))
+    ax.plot(np.arange(plot_count)/fs, conv_direct[:plot_count], label="Linear convolution")
+    ax.plot(np.arange(conv_len)/fs, conv_filter, "--", label="lfilter output")
+    ax.set_xlabel("Time (seconds)")
+    ax.set_ylabel("Amplitude")
+    ax.set_title("Convolution and FIR Filtering")
+    ax.legend()
+    fig.tight_layout()
+    render_figure(fig)
+
+    st.divider()
+    st.subheader("Experiment 6 — Z-Transform Special Cases")
+    st.markdown(
+        "These short sequence demonstrations follow the lecture's impulse, "
+        "unit-step, time-shifting, and linearity properties."
+    )
+    special_choice = st.selectbox(
+        "Select a sequence experiment",
+        [
+            "Impulse δ[n]",
+            "Unit step u[n]",
+            "Right-sided exponential aⁿu[n]",
+            "Time shift u[n−k]",
+            "Linearity: 2x₁[n] − x₂[n]",
+        ],
+        key="concept_special_case",
+    )
+    if special_choice == "Impulse δ[n]":
+        ns = np.arange(-5, 16)
+        ys = (ns == 0).astype(float)
+        st.latex(r"\delta[n] \xleftrightarrow{\mathcal{Z}} 1,\quad ROC: \text{entire z-plane}")
+    elif special_choice == "Unit step u[n]":
+        ns = np.arange(-5, 16)
+        ys = (ns >= 0).astype(float)
+        st.latex(r"u[n] \xleftrightarrow{\mathcal{Z}} \frac{1}{1-z^{-1}},\quad ROC: |z|>1")
+    elif special_choice == "Right-sided exponential aⁿu[n]":
+        a_value = st.slider("a value", -0.9, 0.9, 0.5, 0.1, key="concept_a_value")
+        ns = np.arange(-5, 26)
+        ys = np.where(ns >= 0, a_value ** np.maximum(ns, 0), 0.0)
+        st.latex(r"a^n u[n] \xleftrightarrow{\mathcal{Z}} \frac{1}{1-az^{-1}},\quad ROC: |z|>|a|")
+    elif special_choice == "Time shift u[n−k]":
+        k_shift = st.slider("Shift k", 1, 8, 3, key="concept_shift")
+        ns = np.arange(-5, 21)
+        ys = (ns >= k_shift).astype(float)
+        st.latex(r"u[n-k] \xleftrightarrow{\mathcal{Z}} z^{-k}\frac{1}{1-z^{-1}},\quad ROC: |z|>1")
+    else:
+        ns = np.arange(-5, 21)
+        x1 = np.where(ns >= 0, 0.7 ** np.maximum(ns, 0), 0.0)
+        x2 = np.where(ns >= 0, 0.4 ** np.maximum(ns, 0), 0.0)
+        ys = 2*x1 - x2
+        st.latex(r"2x_1[n]-x_2[n] \xleftrightarrow{\mathcal{Z}} 2X_1(z)-X_2(z)")
+    fig, ax = plt.subplots(figsize=(10, 3.5))
+    ax.stem(ns, ys)
+    ax.set_xlabel("Sample index n")
+    ax.set_ylabel("Amplitude")
+    ax.set_title(f"Discrete sequence: {special_choice}")
+    fig.tight_layout()
+    render_figure(fig)
+    st.caption(
+        "These are discrete-time mathematical sequence demonstrations from the "
+        "lecture. They complement the ECG experiments; they are not presented as "
+        "measured physiological signals."
+    )
 
 
 st.divider()
